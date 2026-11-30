@@ -22,18 +22,27 @@ frame_buf = bytearray(BUF_SIZE)
 # STEP 3: SPI
 OV7670_ADDR = 0x21
 
+# --- Pin Configuration (Standard 18-Pin OV7670) ---
+PIN_D0 = 0       # D0..D7 must be consecutive: GP0..GP7
+PIN_SDA = 8      # SIOD (Requires external 4.7k pull-up to 3.3V)
+PIN_SCL = 9      # SIOC (Requires external 4.7k pull-up to 3.3V)
+PIN_XCLK = 10    # Master clock output from Pico to OV7670
+PIN_VSYNC = 11   # Frame sync
+PIN_HREF = 12    # Line valid
+PIN_PCLK = 13    # Pixel clock
+
 # STEP 4: core register table for QQVGA(160x120) RGB565 output
 QQVGA_RGB565_REGS = []
 QQVGA_RGB565_REGS.append( (0x12, 0x80) )		# COM7: soft reset
-QQVGA_RGB565_REGS.append( (0x12, 0x04) )		# COM7: RGB output mode
-QQVGA_RGB565_REGS.append( (0x40, 0xD0) )		# COM15: RGB565 fortmat & output range (0x00~0xFF)
-QQVGA_RGB565_REGS.append( (0x11, 0x01) )		# CLKRC: internal clock
+QQVGA_RGB565_REGS.append( (0x12, 0x04) )		# COM7: RGB mode (0x04) + Color Bar test pattern (0x02)
+QQVGA_RGB565_REGS.append( (0x40, 0xD0) )		# COM15: RGB565 full output range (0x00..0xFF)
+QQVGA_RGB565_REGS.append( (0x11, 0x03) )		# CLKRC: Divide internal clock by 4 (slows PCLK for clean probing)
 QQVGA_RGB565_REGS.append( (0x0C, 0x04) )		# COM3: DCW(downsampling) scaling activation
-QQVGA_RGB565_REGS.append( (0x3E, 0x1A) )		# COM14: passive scaling & PCLK (/4)
+QQVGA_RGB565_REGS.append( (0x3E, 0x1A) )		# COM14: Manual scaling + PCLK divide
 QQVGA_RGB565_REGS.append( (0x70, 0x3A) )		# SCALING_XSC: horizontal scaling coefficient
 QQVGA_RGB565_REGS.append( (0x71, 0x35) )		# SCALING_YSC: vertical scaling coefficient
-QQVGA_RGB565_REGS.append( (0x72, 0x22) )		# SCALING_DCWCTR: hori/vert/ 1/4 downsampling (640x480 -> 160x120)
-QQVGA_RGB565_REGS.append( (0x73, 0xF2) )		# SCALING_PCLK_DIV: DSP scaling clock 4
+QQVGA_RGB565_REGS.append( (0x72, 0x22) )		# SCALING_DCWCTR: Downsample to QQVGA (160x120)
+QQVGA_RGB565_REGS.append( (0x73, 0xF2) )		# SCALING_PCLK_DIV: DSP clock divide
 QQVGA_RGB565_REGS.append( (0xA2, 0x02) )		# SCALING_PCLK_DELAY: pixel clock delay
 QQVGA_RGB565_REGS.append( (0x15, 0x00) )		# COM10: default polarity (VSYNC/HREF/PCLK)
 QQVGA_RGB565_REGS.append( (0x4F, 0x80) )		# default clock matrix
@@ -46,29 +55,31 @@ QQVGA_RGB565_REGS.append( (0x58, 0x9E) )		# default clock matrix
 
 # STEP 5: PIO assemly, VSYNC/HREF sync -> capture 8bits(GP9~7) after each PCLK rising edge
 @rp2.asm_pio(
-    in_shiftdir=rp2.PIO.SHIFT_RIGHT, 	# little endian memory byte sequence conservation
-    autopush=True,						# 32bits(4 bytes) accumulation -> automatic RX FIFO transfer
+    in_shiftdir=rp2.PIO.SHIFT_RIGHT, 	# Pack first byte into LSB (little-endian)
+    autopush=True,						# Push to RX FIFO every 32 bits (4 bytes)
     push_thresh=32
 )
 
 #
 def ov7670_capture():
-    wrap_target()
+    # 1. Wait for a fresh frame boundary (VSYNC High -> Low)
     wait(1, gpio, 11)			# VSYNC high
     wait(0, gpio, 11)			# VSYNC low -> new frame
     
+    # 2. Sample bytes on PCLK rising edges while HREF is High
     label('capture_loop')
-    wait(1, gpio, 12)			# HREF high
-    wait(1, gpio, 13)			# PLCK rising edge
-    in_(pins, 8)				# GP0~GP7 piin state 8bits reading
-    wait(0, gpio, 13)			# PCLK falling edge
+    wrap_target()
+    wait(1, gpio, 12)			# Block until HREF goes High (active row)
+    wait(1, gpio, 13)			# Wait for PCLK rising edge (data valid window)
+    in_(pins, 8)				# Read D0..D7 simultaneously in 1 clock cycle (8 ns)
+    wait(0, gpio, 13)			# Wait for PCLK falling edge before next sample
     wrap()
 
 #
 def init_camera():
     # XCLK master clock output (GP10, 12.5MHz, duty ratio 50%)
     xclk = machine.PWM( machine.Pin(10), freq=12_500_000, duty_u16=32768)
-    time.sleep_ms(50)		# PLL stabilization
+    time.sleep_ms(20)		# PLL stabilization
     
     # I2C(SCCB) initialization (GP8=SDA, GP9=SCL)
     i2c = machine.I2C(0, sda=machine.Pin(8), scl=machine.Pin(9), freq=100_000)
@@ -131,6 +142,7 @@ def capture_frame(sm, dma, target_buf):
     sm.active(1)			# PIO capture start
     while dma.active():		# 1 frame (38,400 byte) transfer complete
         pass
+
     sm.active(0)
 
 
