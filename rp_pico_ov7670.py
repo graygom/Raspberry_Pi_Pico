@@ -192,6 +192,38 @@ def capture_frame(sm, dma, target_buf):
     sm.active(0)
     
 #
+def capture_frame_to_sram(sm, dma):
+    #
+    sm.active(0)
+    sm.restart()
+    
+    # PIO RX FIFO
+    while sm.rx_fifo():
+        sm.get()
+        
+    # size=1 -> 16-bit half-word transfer; treq_sel=4 -> DREQ_PIO0_RX0
+    ctrl = dma.pack_ctrl(
+        size=1,
+        inc_read=False,
+        inc_write=True,
+        treq_sel=4
+    )
+    
+    dma.config(
+        read=sm,
+        write=frame_buf,
+        count=BUF_SIZE // 2,		# 19,200 16-bit pixels
+        ctrl=ctrl,
+        trigger=True
+    )
+    
+    sm.active(1)			# PIO capture start
+    while dma.active():		# 1 frame (38,400 byte) transfer complete
+        pass
+
+    sm.active(0)
+    
+#
 def connect_wifi():
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
@@ -344,4 +376,6 @@ if False:
     print('capture completed! first 4pixel(8bytes) data: %s' % list(frame_buf[:8]))
 
     wlan = connect_wifi()
+
+
 
