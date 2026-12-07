@@ -1,5 +1,5 @@
 #
-# TITLE: RP-pico WH web server + OV7670
+# TITLE: RP-pico W web server + OV7670
 # AUTHOR: Hyunseung Yoo
 # PURPOSE:
 # REVISION:
