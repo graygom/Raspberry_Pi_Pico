@@ -1,5 +1,5 @@
 #
-# TITLE: RP-PICO W + SSD1306
+# TITLE: RP-PICO W + SSD1306 + Web-server
 # AUTHOR: Hyunseung Yoo
 # PURPOSE:
 # REVISION:
@@ -9,13 +9,14 @@
 import time
 import network
 import rp2
+import socket
 from machine import Pin, I2C
 from ssd1306 import SSD1306_I2C
 
 # USER input
 wifi_ssid = 'blackgom2'			# name
 wifi_pswd = 'jkkk9519'			#
-wifi_timeout = 15				# sec
+wifi_timeout = 20				# sec
 web_port = 80
 
 # I2C0 > pin
@@ -26,11 +27,11 @@ I2C_SCL_PIN = 1			# GP1
 # SSD1306 128x64
 SSD1306_WIDTH = 128		#
 SSD1306_HEIGHT = 64		#
-SSD1306_ADDR = 0x3C		# address
+SSD1306_ADDR = 0x3C		# I2C default address
 
 # pump control signal
-pump1 = Pin(2, Pin.OUT, value=0)		# GP2
-pump2 = Pin(3, Pin.OUT, value=0)		# GP3
+gp2 = Pin(2, Pin.OUT, value=0)		# GP2
+gp3 = Pin(3, Pin.OUT, value=0)		# GP3
 
 # RP-PICO W > on-board LED
 led = Pin('LED', Pin.OUT)
@@ -208,7 +209,7 @@ def show_status(oled, ip, gp2_val, gp3_val, rssi=None):
     show_lines(oled, 'Pump Web Server', lines)
 
 # function > on-board wifi
-def connect_wifi(oled, ssid, pswd, timeout=15):
+def connect_wifi(oled, ssid, pswd, timeout=20):
     # korean wifi
     rp2.country('KR')
     # wlan
@@ -272,7 +273,103 @@ def build_html(gp2_val, gp3_val):
     html = html.replace('__GP3_TEXT__', '1 (ON)' if gp3_val else '0 (OFF)')
     html = html.replace('__GP3_ON_ACT__', 'active' if gp3_val else '')
     html = html.replace('__GP3_OFF_ACT__', '' if gp3_val else 'active')
+    #
+    return html
 
+# function > web server
+def run_web_server(oled, wlan, ip):
+    #
+    addr = socket.getaddrinfo('0.0.0.0', web_port)[0][-1]
+    #
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(addr)
+    server.listen(4)
+    server.settimeout(1.0)
+    #
+    print(f'web server running: http://{ip}/')
+    show_status(oled, ip, gp2.value(), gp3.value(), get_rssi(wlan))
+    #
+    try:
+        while True:
+            # task 1
+            try:
+                conn, client_addr = server.accept()
+            except OSError as e:
+                # 110: ETIMEDOUT
+                # 11:  EAGAIN
+                if e.args and e.args[0] in (110, 11):
+                    continue
+                raise
+            # task 2
+            try:
+                conn.settimeout(2.0)
+                request = conn.recv(1024)
+                if not request:
+                    continue
+                #
+                raw_line = request.split(b'\r\n', 1)[0]
+                parts = raw_line.split(b' ')
+                path = parts[1].split(b'?', 1)[0] if len(parts) >= 2 else b'/'
+                #
+                if path == b'/favicon.ico':
+                    conn.sendall(b'HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n')
+                    continue
+                #
+                changed = False
+                if path == b'/gp2/on':
+                    gp2.value(1)
+                    changed = True
+                elif path == b'/gp2/off':
+                    gp2.value(0)
+                    changed = True
+                elif path == b'/gp3/on':
+                    gp3.value(1)
+                    changed = True
+                elif path == b'/gp3/off':
+                    gp3.value(0)
+                    changed = True
+                #
+                if changed:
+                    print(f'[{client_addr[0]}] {path.decode()} -> GP2={gp2.value()}, GP3={gp3.value()}')
+                    show_status(oled, ip, gp2.value(), gp3.value(), get_rssi(wlan))
+                    # redirect
+                    conn.sendall(
+                        b'HTTP/1.1 303 see other\r\n'
+                        b'location: /\r\n'
+                        b'cache-control no-store\r\n'
+                        b'connection: close\r\n\r\n'
+                    )
+                    continue
+                #
+                body = build_html(gp2.value(), gp3.value()).encode('utf-8')
+                header = (
+                    'HTTP/1.1 200 OK\r\n'
+                    'Content-Type: text/html; charset=utf-8\r\n'
+                    'Cache-Control: no-store\r\n'
+                    f'Content-Length: {len(body)}\r\n'
+                    'Connection: close\r\n\r\n'
+                ).encode('utf-8')
+                #
+                conn.sendall(header)
+                conn.sendall(body)
+            #
+            except OSError as e:
+                print('client communication error:', e)
+            #
+            finally:
+                conn.close()
+    #
+    except KeyboardInterrupt:
+        print('web server closed.')
+    #
+    finally:
+        server.close()
+        gp2.value(0)
+        gp3.value(0)
+        
+            
+#==========
 # main
 def main():
     #
@@ -291,22 +388,28 @@ def main():
         print(f'Gateway : {gateway}')
         print(f'DNS     : {dns}')
         #
-        lines = [ 'status: OK',
-                  'ID Address:',
-                  ip, ]
-        #
-        try:
-            rssi = wlan.status('rssi')
-            lines.append(f'RSSI: {rssi} dBm')
-        except Exception:
-            pass
-        
-        #
-        show_lines(ssd1306, 'RP PICO W network', lines)
+        run_web_server(ssd1306, wlan, ip)
     #
     except Exception as e:
         print('exception', e)
-        
+        #
+        led.off()
+        #
+        msg = str(e)
+        if 'Wrong Password' in msg:
+            detail = 'Wrong Password'
+        elif 'AP Not Found' in msg:
+            detail = 'AP Not Found'
+        elif 'Connect Failed' in msg:
+            detail = 'Connect Failed'
+        else:
+            detail = 'Wi-Fi Timeout'
+        #
+        show_lines(ssd1306, 'Wi-Fi Error', [
+            detail,
+            'check SSID/PW',
+            '2.4GHz only!',
+        ])
 
 # MAIN
 if __name__ == '__main__':
