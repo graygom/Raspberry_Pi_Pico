@@ -15,7 +15,7 @@ from ssd1306 import SSD1306_I2C
 
 # USER input
 wifi_ssid = 'blackgom2'			# name
-wifi_pswd = 'jkkk9519'			#
+wifi_pswd = '         '			#
 wifi_timeout = 20				# sec
 web_port = 80
 
