@@ -45,11 +45,14 @@ CAM_W = 160
 CAM_H = 120
 CAM_FRAME_SIZE = CAM_W * CAM_H * 2		# RGB565(16b) 38,400 bytes 
 CAM_ADDR = 0x21							# 8b 0x42(W)/0x43(R) -> 7b 0x21
-CAM_SCCB_FREQ = 50_000					# 50kHz
-CAM_CLKRC = 0x03						# 0x03: /4 (stable ~3.9fps), 0x01: /2 (~7.8fps)
+CAM_SCCB_FREQ = 50_000					# 50kHz ! 100kHz
+CAM_CLKRC = 0x01						# 0x03: /4 (stable ~3.9fps), 0x01: /2 (~7.8fps)
 CAM_TEST_PATTERN = False				# True: interal default color bar output (wiring/timing debugging)
 CAM_FLIP_H = False						# True: left-right mirroring
 CAM_FLIP_V = False						# True: top-bottom mirroring
+
+CAM_COM10 = 0x20						# 1st test: 0x20(rising edge), 0x30(fall edge)
+CAM_DSP_COLORBAR = False				# True:
 
 # RP2040 PIO0 RXF0 register & DREQ number
 PIO0_RXF0_ADDR = 0x50200020
@@ -76,10 +79,10 @@ led = Pin('LED', Pin.OUT)
 )
 def ov7670_capture():
     wrap_target()
-    wait(1, gpio, 19)		# HREF high
-    wait(1, gpio, 20)		# PCLK rising edge
-    in_(pins, 8)			# D0..7 1-byte sampling -> LSB[7:0] autopush
-    wait(0, gpio, 20)		# PCLK falling edge
+    wait(1, gpio, 19)			# HREF high
+    wait(1, gpio, 20) [4]		# PCLK rising edge, 120ns stand-by (signal stabilization)
+    in_(pins, 8)				# D0..7 1-byte sampling -> LSB[7:0] autopush
+    wait(0, gpio, 20)			# PCLK falling edge
     wrap()
     
 #=====
@@ -115,7 +118,7 @@ class OV7670:
         )
         
         # STEP 1: XCLK generation (for SCCB response)
-        self.xclk_hz = self._start_xclk(target_hz = 12_000_000)
+        self.xclk_hz = self._start_xclk(target_hz = 20_830_000)
         print(f'OV7670 XCLK start:{self.xclk_hz / 1_000_000:.3f} MHz (GP{CAM_XCLK_PIN})')
         time.sleep_ms(50)
         
@@ -145,7 +148,7 @@ class OV7670:
         ver = self._read_reg(0x0B)
         midh = self._read_reg(0x1C)
         midl = self._read_reg(0x1D)
-        print(f''OV7670 ID: PID={hex(pid)} VER={hex(ver)} MIDH={hex(midh)} MIDL={hex(midl)})
+        print(f'OV7670 ID: PID={hex(pid)} VER={hex(ver)} MIDH={hex(midh)} MIDL={hex(midl)}')
         if pid != 0x76 or ver != 0x73:
             raise RuntimeError(f'expected ID(0x76/0x73) incorrect: PID={hex(pid)} VER={hex(ver)}')
         
@@ -187,7 +190,7 @@ class OV7670:
         print('OV7670 initialization completed:', self.info)
         
     #
-    def _start_xclk(self, target_hz=12_000_000):
+    def _start_xclk(self, target_hz=20_830_000):
         # PWM
         self.xclk_pwm = PWM(Pin(CAM_XCLK_PIN))
         #
@@ -234,7 +237,6 @@ class OV7670:
             mvfp |= 0x10
         #
         xsc = 0x3A
-        ysc = 0xb5 if CAM_TEST_PATTERN else 0x35	# color bar test pattern option
         #
         regs = (
             # clock * internal regulator
@@ -245,30 +247,32 @@ class OV7670:
             (0x40, 0xD0),			# COM15: [00..FF] full range + RGB565
             (0x8C, 0x00),			# RGB444: disabled
             (0x04, 0x00),			# COM1: CCIR656 disabled
-            (0x34, 0x04),			# TSLB: basic byte order
+            (0x3A, 0x04),			# TSLB: basic byte order
             # sync signal polarity & blanking protection (core setting to jiggling)
-            (0x15, 0x20),			# COM10: PCLK stop during HBLANK, VSYNC active HIGH, rising edge valid
+            (0x15, CAM_COM10),		# COM10: PCLK stop during HBLANK, VSYNC active HIGH, rising edge valid ~ revised 1
             (0x1E, mvfp),			# MVFP: basic direction / mirror / flip
             # sensor windowing (640x480 -> 4x4 DCW 160x120 generation)
-            (0x17, 0x16),			# HSTART
-            (0x18, 0x04),			# HSTOP
+            (0x17, 0x14),			# HSTART (0x16 -> 0x14)
+            (0x18, 0x02),			# HSTOP (0x04 -> 0x02)
             (0x32, 0xA4),			# HREF (width 640 pixel extension ordering)
             (0x19, 0x02),			# VSTART
             (0x1A, 0x7A),			# VSTOP
             (0x03, 0x0A),			# VREF (height 480 line extension ordering)
             # QQVGA (160x120) down sampling & scaling PCLK
-            (0x0C, 0x0C),			# COM3: SCALEEN(0x08) | DCWEN(0x04)
+            (0x0C, 0x04),			# COM3: SCALEEN(0x08) | DCWEN(0x04) ~ revised 1
             (0x3E, 0x1A),			# COM14: passive scale PCLK /4
             (0x70, xsc),			# scaling_xsc
-            (0x71, ysc),			# scaling_ysc (0xB5 = color bar)
             (0x72, 0x22),			# scaling_dcwctr: width/4, height/4
             (0x73, 0xF2),			# scaling_pclk_div: DSP scale PCLK /4
-            (0xA2, 0x02),			# scaling_pclk_delay: 2 PCLK
+            (0xA2, 0x02),			# scaling_pclk_delay: 2 PCLK    
+            (0x42, 0x08 if (CAM_TEST_PATTERN and CAM_DSP_COLORBAR) else 0x00),		# COM17 ~ revised 1
+            (0x71, 0xB5 if (CAM_TEST_PATTERN and not CAM_DSP_COLORBAR) else 0x35),	#  ~ revised 1
+            
             # AGC/AEC/AWB initial setting & 60Hz fliker protection in korea
             (0x13, 0xE0),			# COM8: AGC/AEC/AWB temporary OFF
             (0x14, 0x18),			# COM9: AGC max gain 4x (noise reduction)
             (0x3B, 0x02),			# COM11: 60Hz vending filter (korea)
-            (0x3D, 0x0C),			# COM13: gamma + UV auto calibration
+            (0x3D, 0xC0),			# COM13: gamma + UV auto calibration
             (0x41, 0x08),			# COM16: AWB gain enable
             # RGB565 standard color matrix (Linux ov7670.c)
             (0x4F, 0xB3),			# MTX1
@@ -279,7 +283,9 @@ class OV7670:
             (0x54, 0xE4),			# MTX6
             (0x58, 0x9E),			# MTXS
             # AGC/AWB/AEC final activation
-            (0x13, 0xE7),			# COM8: fast AGC/AEC + vending + AGC + AWB + AEC ON
+            (0x13, 0xE0 if CAM_TEST_PATTERN else 0xE7),		# AGC/AWB/AEC OFF @TEST PATTERN
+            # color balance
+            (0xB0, 0x84),			# RSVD
         )
         #
         for reg, val in regs:
@@ -306,7 +312,7 @@ class OV7670:
         #
         if not self.info.get('ok'):
             raise RuntimeError(
-                self.info.get('msg', 'cameta not initialized')
+                self.info.get('msg', 'camera not initialized')
             )
         #
         t_start = time.ticks_ms()
@@ -316,14 +322,16 @@ class OV7670:
         for attempt in range(3):
             #
             sm.active(0)
-            while sm.rxfifo():
+            while sm.rx_fifo():
                 sm.get()
             sm.restart()
             sm.exec(0x0000)		# PC -> PIO0 address 0 (wait HREF)
             # frame > VSYNC 0 -> 1 (blanking start) -> 0 (new frame line 0)
+            t_v0 = time.ticks_ms()
             self._wait_vsync_level(0, 1500)
             self._wait_vsync_level(1, 1500)
             self._wait_vsync_level(0, 1500)
+            t_v1 = time.ticks_ms()
             #
             if self.href.value() != 0:
                 continue
@@ -359,8 +367,10 @@ class OV7670:
             #
             rem = dma.count
             if rem != 0:
-                raise RuntimeError(f'imcomplete frame received ({CAM_FRAME_SIZE - rem}/{CAM_FRAME_SIZE}B)')
+                raise RuntimeError(f'incomplete frame received ({CAM_FRAME_SIZE - rem}/{CAM_FRAME_SIZE}B)')
             #
+            self.t_vsync_ms = time.ticks_diff(t_v1, t_v0)
+            self.t_dma_ms = time.ticks_diff(time.ticks_ms(), t_v1)
             self.last_capture_ms = time.ticks_diff(time.ticks_ms(), t_start)
             #
             return self.frame_buf
@@ -390,8 +400,8 @@ class OV7670:
                 pass
 
 # HTML template (without external library)
-HTML_TEMPLATE = '''<!DOCTYPE teml>
-<html lang="kr">
+HTML_TEMPLATE = '''<!DOCTYPE html>
+<html lang="ko">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -422,11 +432,11 @@ HTML_TEMPLATE = '''<!DOCTYPE teml>
             border-radius: 12px;
             padding: 18px;
             width: 220px;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0,35);
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
         }
         .cam-card {
             width: 100%;
-            max-width: 460px
+            max-width: 460px;
         }
         h2 {
             margin: 0 0 8px;
@@ -466,7 +476,7 @@ HTML_TEMPLATE = '''<!DOCTYPE teml>
             text-decoration: none;
             color: #ffffff;
             font-weight: 600;
-            font-szie: 0.88rem;
+            font-size: 0.88rem;
             opacity: 0.5;
             border: 2px solid transparent;
             cursor: pointer;
@@ -495,18 +505,18 @@ HTML_TEMPLATE = '''<!DOCTYPE teml>
         }
         canvas {
             display: block;
-            margin: 10ps auto 12px;
+            margin: 10px auto 12px;
             width: 320px;
             height: 240px;
             max-width: 100%;
-            background: #020617
+            background: #020617;
             border: 2px solid #334155;
             border-radius: 8px;
-            image-rendering: pixellated;
+            image-rendering: pixelated;
         }
         .meta {
             font-size: 0.82rem;
-            color = #94a3b;
+            color: #94a3b8;
             margin-top: 8px;
             min-height: 1.2em;
         }
@@ -519,28 +529,28 @@ HTML_TEMPLATE = '''<!DOCTYPE teml>
         <div class="card">
             <h2>GPIO 2</h2>
             <div id="led2" class="led __GP2_LED__"></div>
-            <div is="txt2" class="state">Output: __GP2_TEXT__</div>
+            <div id="txt2" class="state">Output: __GP2_TEXT__</div>
             <div class="btns">
-                <a id="b2on" class="btn on __GP2_ON_ACT__" href="/gp2/on">1 (ON)</a>
-                <a id="b2off" class="btn off __GP2_OFF_ACT__" href="/gp2/off">0 (OFF)</a>
+                <a id="b2on" class="btn on __GP2_ON_ACT__" href="/gp2/on" onclick="return setPin(2, 'on')">1 (ON)</a>
+                <a id="b2off" class="btn off __GP2_OFF_ACT__" href="/gp2/off" onclick="return setPin(2, 'off')">0 (OFF)</a>
             </div>
         </div>
         <div class="card">
-            <h2>GPIO 3</h3>
+            <h2>GPIO 3</h2>
             <div id="led3" class="led __GP3_LED__"></div>
             <div id="txt3" class="state">Output: __GP3_TEXT__</div>
             <div class="btns">
-                <a id="b3on" class="btn on __GP3_ON_ACT__" href="/gp3/on">1 (ON)</a>
-                <a id="b3off" class="btn off __GP3_OFF_ACT__" href="/gp3/off">0 (OFF)</a>
+                <a id="b3on" class="btn on __GP3_ON_ACT__" href="/gp3/on" onclick="return setPin(3, 'on')">1 (ON)</a>
+                <a id="b3off" class="btn off __GP3_OFF_ACT__" href="/gp3/off" onclick="return setPin(3, 'off')">0 (OFF)</a>
             </div>
         </div>
         <div class="card cam-card">
-            <h2>OV767- monitor (QQVGA 160x120)</h2>
+            <h2>OV7670- monitor (QQVGA 160x120)</h2>
             <canvas id="cam" width="160" height="120"></canvas>
             <div class="btns">
                 <button class="btn solid" onclick="captureOnce()">Capture</button>
                 <button id="streamBtn" class="btn on active" onclick="toggleStream()">Start Stream</button>
-                <a class="btn dl" href=/capture.bmp" download="pump_qqvga.bmp">Save BMP</a>
+                <a class="btn dl" href="/capture.bmp" download="pump_qqvga.bmp">Save BMP</a>
             </div>
             <div id="camMeta" class="meta">Idle (Click Capture or Start Stream)</div>
         </div>
@@ -567,13 +577,13 @@ function updatePinUI(pin, val) {
 
 async function setPin(pin, action) {
     try {
-        const res = await fetch('/gp' + pin + '/' + action + '?ajax=1, {cache: 'no-store'});
+        const res = await fetch('/gp' + pin + '/' + action + '?ajax=1', {cache: 'no-store'});
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         updatePinUI(2, data.gp2);
-        updatePinUI(3, data,gp3);
+        updatePinUI(3, data.gp3);
     } catch (e) {
-        window.location.href = '/gp/ + pin + '/' + action;
+        window.location.href = '/gp' + pin + '/' + action;
     }
     return false;
 }
@@ -585,7 +595,7 @@ function drawRGB565(buf) {
         const hi = src[i + 0];
         const lo = src[i + 1];
         const r5 = (hi >> 3) & 0x1F;
-        const g6 = ((hi & 0x07) << 3) (lo >> 5) & 0x07);
+        const g6 = ((hi & 0x07) << 3) | ((lo >> 5) & 0x07);
         const b5 = lo & 0x1F;
         dst[p + 0] = (r5 << 3) | (r5 >> 2);
         dst[p + 1] = (g6 << 2) | (g6 >> 4);
@@ -602,7 +612,7 @@ async function fetchFrame() {
         const t0 = performance.now();
         const res = await fetch('/frame.bin?t=' + Date.now(), { cache: 'no-store' });
         if (!res.ok) {
-            const msg = await.res.text();
+            const msg = await res.text();
             camMeta.textContent = 'Error: ' +msg;
             return false;
         }
@@ -616,7 +626,7 @@ async function fetchFrame() {
         const dt = now - t0;
         const fps = lastT ? (1000 / (now - lastT)).toFixed(1) : '-';
         lastT = now;
-        camMeta.textContent = 'OK | ' + ab.byteLength + 'B | ' + dt.toFixed(0) + 'ms | ' + fps + ' fps');
+        camMeta.textContent = 'OK | ' + ab.byteLength + 'B | ' + dt.toFixed(0) + 'ms | ' + fps + ' fps';
         return true;
     } catch(e) {
         camMeta.textContent = 'Fetch failed: ' + e.message;
@@ -724,10 +734,11 @@ def connect_wifi(oled, ssid, pswd, timeout=20):
     wlan.active(True)
     #
     if wlan.isconnected():
+        wlan.config(pm=0xA11140)		# CYW43 Wi-Fi eco mode OFF
         led.on()
         return wlan
     #
-    print(f'connecting to Wi-Fi: {wifi_ssid}')
+    print(f'connecting to Wi-Fi: {ssid}')
     wlan.connect(ssid, pswd)
     
     #
@@ -754,14 +765,14 @@ def connect_wifi(oled, ssid, pswd, timeout=20):
     #
     if status != 3:
         #
-        led_off()
+        led.off()
         #
         error_map = { -1: 'connection fail',
                       -2: 'AP not found',
                       -3: 'wrong password' }
         #
         error_msg = error_map.get(status, 'timeout')
-        raise RuntimeError(f'wifi connection failed (status={status}: {error_msg}')
+        raise RuntimeError(f'wifi connection failed (status={status}: {error_msg})')
     #
     led.on()
     #
@@ -784,7 +795,7 @@ def build_html(gp2_val, gp3_val):
     return html
 
 # function > web server > send_all
-def send_all(conn, data, chunk_size=2048):
+def send_all(conn, data, chunk_size=4096):
     #
     mv = memoryview(data)
     total = len(mv)
@@ -822,23 +833,46 @@ def send_response(conn, status, content_type, body):
 def send_bmp(conn, cam):
     #
     fb = cam.capture_frame()
-    rgb_size = CAM_W * CAM_M * 3
+    rgb_size = CAM_W * CAM_H * 3
     #
     bmp_header = (
-        struct.pack('<2sIHHI', b'BM', 54 + rgb_size, 0, 0, 54) +
-        struct.pack('<IiiHHIIiiII, 40, CAM_W, -CAM_H, 1, 24, 0, rgb_size, 2835, 2835, 0, 0)
+        struct.pack('<2sIHHI', b'BM', 54 + rgb_size, 0, 0, 54)
+        + struct.pack('<IiiHHIIiiII', 40, CAM_W, -CAM_H, 1, 24, 0, rgb_size, 2835, 2835, 0, 0)
     )
     #
-    http_header = 
-
-
-
-
-
-
+    http_header = (
+        'HTTP/1.1 200 OK\r\n'
+        'Content-Type: image/bmp\r\n'
+        'Cache-Control: no-store\r\n'
+        f'Content-Length: {54 + rgb_size}\r\n'
+        'Connection: close\r\n\r\n'
+    ).encode('utf-8')
+    #
+    send_all(conn, http_header)
+    send_all(conn, bmp_header)
+    #
+    row_buf = cam.row_buf
+    row_bytes = CAM_W * 2
+    #
+    for y in range(CAM_H):
+        src_off = y * row_bytes
+        dst = 0
+        for _ in range(CAM_W):
+            hi = fb[src_off]
+            lo = fb[src_off + 1]
+            src_off += 2
+            r5 = (hi >> 3) & 0x1F
+            g6 = ((hi & 0x07) << 3) | ((lo >> 5) & 0x07)
+            b5 = lo & 0x1F
+            row_buf[dst + 0] = (b5 << 3) | (b5 >> 2)		# B
+            row_buf[dst + 1] = (g6 << 2) | (g6 >> 4)		# G
+            row_buf[dst + 2] = (r5 << 3) | (r5 >> 2)		# R
+            dst += 3
+        #
+        send_all(conn, row_buf, 480)
     
 # function > web server
-def run_web_server(oled, wlan, ip):
+def run_web_server(oled, wlan, ip, cam):
     #
     addr = socket.getaddrinfo('0.0.0.0', web_port)[0][-1]
     #
@@ -848,8 +882,10 @@ def run_web_server(oled, wlan, ip):
     server.listen(4)
     server.settimeout(1.0)
     #
-    print(f'web server running: http://{ip}/')
-    show_status(oled, ip, gp2.value(), gp3.value(), get_rssi(wlan))
+    cam_ok = cam is not None and cam.info.get('ok', False)
+    #
+    print(f'web server running: http://{ip}/ (free RAM: {gc.mem_free()} B)')
+    show_status(oled, ip, gp2.value(), gp3.value(), cam_ok, get_rssi(wlan))
     #
     try:
         while True:
@@ -864,19 +900,25 @@ def run_web_server(oled, wlan, ip):
                 raise
             # task 2
             try:
-                conn.settimeout(2.0)
+                conn.settimeout(0.25)			# 1.0 -> 0.25
                 request = conn.recv(1024)
                 if not request:
                     continue
+                conn.settimeout(5.0)
                 #
                 raw_line = request.split(b'\r\n', 1)[0]
                 parts = raw_line.split(b' ')
-                path = parts[1].split(b'?', 1)[0] if len(parts) >= 2 else b'/'
+                full_path = parts[1] if len(parts) >= 2 else b'/'
+                if b'?' in full_path:
+                    path, query = full_path.split(b'?', 1)
+                else:
+                    path, query = full_path, b''
+                is_ajax = b'ajax=1' in query
                 #
                 if path == b'/favicon.ico':
-                    conn.sendall(b'HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n')
+                    conn.send(b'HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n')
                     continue
-                #
+                # GPIO 2/ 3
                 changed = False
                 if path == b'/gp2/on':
                     gp2.value(1)
@@ -893,42 +935,82 @@ def run_web_server(oled, wlan, ip):
                 #
                 if changed:
                     print(f'[{client_addr[0]}] {path.decode()} -> GP2={gp2.value()}, GP3={gp3.value()}')
-                    show_status(oled, ip, gp2.value(), gp3.value(), get_rssi(wlan))
-                    # redirect
-                    conn.sendall(
-                        b'HTTP/1.1 303 see other\r\n'
-                        b'location: /\r\n'
-                        b'cache-control no-store\r\n'
-                        b'connection: close\r\n\r\n'
-                    )
+                    show_status(oled, ip, gp2.value(), gp3.value(), cam_ok, get_rssi(wlan))
+                    #
+                    if is_ajax:
+                        send_response(
+                            conn,
+                            '200 OK',
+                            'application/json',
+                            f'{{"gp2":{gp2.value()}, "gp3":{gp3.value()}}}',
+                        )
+                    else:
+                        conn.send(
+                            b'HTTP/1.1 303 See Other\r\n'
+                            b'Location: /\r\n'
+                            b'Cache-Control: no-store\r\n'
+                            b'Connection: close\r\n\r\n'
+                        )
                     continue
-                #
-                body = build_html(gp2.value(), gp3.value()).encode('utf-8')
-                header = (
-                    'HTTP/1.1 200 OK\r\n'
-                    'Content-Type: text/html; charset=utf-8\r\n'
-                    'Cache-Control: no-store\r\n'
-                    f'Content-Length: {len(body)}\r\n'
-                    'Connection: close\r\n\r\n'
-                ).encode('utf-8')
-                #
-                conn.sendall(header)
-                conn.sendall(body)
+                        
+                # OV7670
+                if path == b'/cam/info':
+                    info = cam.info if cam else {'ok':False, 'msg':'Camera init failed'}
+                    send_response(conn, '200 OK', 'text/plain; charset=utf-8', str(info))
+                    continue
+                
+                # raw RGB565 frame (canvas live stream, 38,400B)
+                if path == b'/frame.bin':
+                    #
+                    if not cam_ok:
+                        msg = cam.info.get('msg', 'camera unavailable') if cam else 'camera init failed'
+                        send_response(conn, '503 Service Unavailable', 'text/plain; charset=utf-8', msg)
+                        continue
+                    #
+                    try:
+                        t0 = time.ticks_ms()
+                        fb = cam.capture_frame()
+                        t1 = time.ticks_ms()
+                        send_response(conn, '200 OK', 'application/octet-stream', fb)
+                        t2 = time.ticks_ms()
+                        print(f'Frame vsync={cam.t_vsync_ms}ms dma={cam.t_dma_ms}ms send={time.ticks_diff(t2, t1)}ms total={time.ticks_diff(t2, t0)}ms')
+                    except Exception as e:
+                        print('frame capture error:', e)
+                        send_response(conn, '500 Internal Server Error', 'text/plain; charset=utf-8', str(e))
+                    continue
+                
+                # standard 24-bit BMP download/view
+                if path == b'/capture.bmp':
+                    if not cam_ok:
+                        send_response(conn, '503 service unavailable', 'text/plain; charset=utf-8', 'camera unavailable')
+                        continue
+                    try:
+                        send_bmp(conn, cam)
+                    except Exception as e:
+                        print('BMP transfer error:', e)
+                        send_response(conn, '500 internal server error', 'text/plain; charset=utf-8', str(e))
+                    continue
+                
+                # main control web page
+                send_response(conn, '200 OK', 'text/html; charset=utf-8', build_html(gp2.value(), gp3.value()))
             #
             except OSError as e:
-                print('client communication error:', e)
+                if not( e.args and e.args[0] in (110, 11) ):
+                    print('client communication error:', e)
             #
             finally:
                 conn.close()
     #
     except KeyboardInterrupt:
-        print('web server closed.')
+        print('server is closed.')
     #
     finally:
         server.close()
         gp2.value(0)
         gp3.value(0)
-        
+        if cam is not None:
+            cam.close()
+                
             
 #==========
 # main
@@ -938,8 +1020,10 @@ def main():
     #
     show_lines(ssd1306, 'RP-PICO wifi', ['Initializing...'])
     #
+    cam = None
+    #
     try:
-        #
+        # WLAN
         wlan = connect_wifi(ssd1306, wifi_ssid, wifi_pswd, timeout=wifi_timeout)
         ip, subnet, gateway, dns = wlan.ifconfig()
         #
@@ -948,30 +1032,33 @@ def main():
         print(f'Subnet  : {subnet}')
         print(f'Gateway : {gateway}')
         print(f'DNS     : {dns}')
-        #
-        run_web_server(ssd1306, wlan, ip)
+        
+        # OV7670 initialization
+        show_lines(ssd1306, 'OV7670 Init', ['Starting XCLK...', ip])
+        try:
+            cam = OV7670()
+        except Exception as ce:
+            print('OV7670 initialization error:', ce)
+            show_lines(ssd1306, 'CAM Init Err', [str(ce)[:16], 'check shell log'])
+            time.sleep(2)
+        
+        # web server
+        gc.collect()
+        run_web_server(ssd1306, wlan, ip, cam)
+    
     #
     except Exception as e:
-        print('exception', e)
+        print('Error:', e)
         #
         led.off()
         #
-        msg = str(e)
-        if 'Wrong Password' in msg:
-            detail = 'Wrong Password'
-        elif 'AP Not Found' in msg:
-            detail = 'AP Not Found'
-        elif 'Connect Failed' in msg:
-            detail = 'Connect Failed'
-        else:
-            detail = 'Wi-Fi Timeout'
+        if cam is not None:
+            cam.close()
         #
-        show_lines(ssd1306, 'Wi-Fi Error', [
-            detail,
-            'check SSID/PW',
-            '2.4GHz only!',
-        ])
+        show_lines(ssd1306, 'system error', [str(e)[:16], 'check shell log'])
 
+
+#==========
 # MAIN
 if __name__ == '__main__':
     main()
